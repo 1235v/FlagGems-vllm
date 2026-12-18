@@ -1187,3 +1187,106 @@ def test_fused_moe_apply_router_weight_on_input(config, dtype):
     ).all(), "result_on_input has non-finite values"
 
     assert result_on_input.abs().sum() > 0, "result_on_input is all zeros"
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX small-route alignment")
+def test_metax_small_grouped_align_dispatch(monkeypatch):
+    from importlib import import_module
+
+    mod = import_module("flaggems_vllm.runtime.backend._metax.ops.fused_moe")
+    calls = []
+    orig_small = mod.moe_align_block_size_small_grouped
+    orig_no_tle = mod.moe_align_block_size_no_tle
+
+    def small(*args, **kwargs):
+        calls.append("small_grouped")
+        return orig_small(*args, **kwargs)
+
+    def no_tle(*args, **kwargs):
+        calls.append("no_tle")
+        return orig_no_tle(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "moe_align_block_size_small_grouped", small)
+    monkeypatch.setattr(mod, "moe_align_block_size_no_tle", no_tle)
+    monkeypatch.setattr(mod, "_METAX_MOE_SMALL_ALIGN", True)
+
+    device = flaggems_vllm.device
+    torch.manual_seed(0)
+    tokens, experts, hidden_size, intermediate_size, topk = 8, 64, 128, 32, 4
+    hidden_states = torch.randn(
+        tokens, hidden_size, device=device, dtype=torch.bfloat16
+    )
+    w1 = torch.randn(
+        experts,
+        intermediate_size * 2,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (1.0 / hidden_size**0.5)
+    w2 = torch.randn(
+        experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (1.0 / intermediate_size**0.5)
+    gating = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+
+    calls.clear()
+    result = fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids)
+    torch_device_fn.synchronize()
+    assert calls == ["small_grouped"]
+    ref = torch_fused_moe_reference(hidden_states, w1, w2, topk_weights, topk_ids)
+    assert_moe_close(result, ref)
+
+    # Rollback switch restores the 4-stage alignment path.
+    monkeypatch.setattr(mod, "_METAX_MOE_SMALL_ALIGN", False)
+    calls.clear()
+    fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids)
+    torch_device_fn.synchronize()
+    assert calls == ["no_tle"]
+
+
+@pytest.mark.fused_experts_impl
+@pytest.mark.skipif(vendor_name != "metax", reason="MetaX small-route alignment")
+def test_metax_small_grouped_align_route_limit(monkeypatch):
+    from importlib import import_module
+
+    mod = import_module("flaggems_vllm.runtime.backend._metax.ops.fused_moe")
+    calls = []
+    orig_small = mod.moe_align_block_size_small_grouped
+    orig_no_tle = mod.moe_align_block_size_no_tle
+
+    def small(*args, **kwargs):
+        calls.append("small_grouped")
+        return orig_small(*args, **kwargs)
+
+    def no_tle(*args, **kwargs):
+        calls.append("no_tle")
+        return orig_no_tle(*args, **kwargs)
+
+    monkeypatch.setattr(mod, "moe_align_block_size_small_grouped", small)
+    monkeypatch.setattr(mod, "moe_align_block_size_no_tle", no_tle)
+    monkeypatch.setattr(mod, "_METAX_MOE_SMALL_ALIGN", True)
+
+    device = flaggems_vllm.device
+    torch.manual_seed(0)
+    tokens, experts, hidden_size, intermediate_size, topk = 33, 64, 128, 32, 4
+    hidden_states = torch.randn(
+        tokens, hidden_size, device=device, dtype=torch.bfloat16
+    )
+    w1 = torch.randn(
+        experts,
+        intermediate_size * 2,
+        hidden_size,
+        device=device,
+        dtype=torch.bfloat16,
+    ) * (1.0 / hidden_size**0.5)
+    w2 = torch.randn(
+        experts, hidden_size, intermediate_size, device=device, dtype=torch.bfloat16
+    ) * (1.0 / intermediate_size**0.5)
+    gating = torch.randn(tokens, experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = make_topk_routing(gating, topk, torch.bfloat16)
+
+    calls.clear()
+    fused_experts_impl(hidden_states, w1, w2, topk_weights, topk_ids)
+    torch_device_fn.synchronize()
+    assert calls == ["no_tle"]
