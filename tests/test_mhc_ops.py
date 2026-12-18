@@ -903,3 +903,18 @@ def test_hc_head_fused_kernel_vs_vllm(n, hidden_size, hc_mult):
     out_triton = hc_head_fused_kernel(**data)
     out_ref = _hc_head_fused_kernel_ref(**data_ref)
     torch.testing.assert_close(out_triton, out_ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.mhc_post
+def test_mhc_post_token_bucket_boundaries():
+    mod = import_module("flaggems_vllm.ops.mhc.mhc_post")
+    values = (0, 1, 64, 65, 512, 513, 4096)
+    assert [mod._mhc_post_token_bucket(n) for n in values] == [
+        1,
+        1,
+        1,
+        2,
+        2,
+        3,
+        3,
+    ]
